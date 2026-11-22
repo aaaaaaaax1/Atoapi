@@ -177,10 +177,208 @@ const UPSTREAM_RESPONSE_HEADERS_TIMEOUT: TokioDuration = TokioDuration::from_sec
 const UPSTREAM_STREAM_FIRST_CHUNK_TIMEOUT: TokioDuration = TokioDuration::from_secs(90);
 // A native Responses FullReplay is already a complete conversation, so an
 // unusually large frozen wire is not made safer by sending it to a provider
-// that may reject the entity while parsing or decompressing it.  Keep this
-// cap well above normal Codex turns (and model context windows) while stopping
-// pathological replay uploads locally, before gzip and the one-shot POST.
-const MAX_NATIVE_RESPONSES_FULL_REPLAY_BODY_BYTES: usize = 16 * 1024 * 1024;
+// that may reject the entity while parsing or decompressing it. The previous
+// 16 MiB cap stranded real long-running sessions just above the boundary, while
+// the observed provider failure did not occur until roughly 82 MiB. Keep a
+// bounded 64 MiB ceiling so normal long sessions and large attachment history
+// continue transparently, while pathological replay uploads still stop locally
+// before gzip and the one-shot POST.
+const MAX_NATIVE_RESPONSES_FULL_REPLAY_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+fn native_full_replay_body_exceeds_limit(body_bytes: usize) -> bool {
+    body_bytes > MAX_NATIVE_RESPONSES_FULL_REPLAY_BODY_BYTES
+}
+
+// Upstream gateways commonly cap the whole request entity well below the
+// model context window. Inline screenshots are byte-heavy but token-light, so
+// Codex's token-based automatic compaction can leave a 150k-token session at
+// 17+ MiB. Once a Codex FullReplay crosses this conservative ceiling, omit its
+// oldest historical inline images before a single upstream dispatch. Keep a
+// two-MiB margin for JSON framing and gateway differences, while preserving
+// the newest images whenever they fit.
+const NATIVE_CODEX_FULL_REPLAY_IMAGE_PRUNE_TRIGGER_BYTES: usize = 14 * 1024 * 1024;
+const NATIVE_CODEX_FULL_REPLAY_IMAGE_PRUNE_TARGET_BYTES: usize = 12 * 1024 * 1024;
+const NATIVE_CODEX_OMITTED_IMAGE_TEXT: &str = "[Atoapi omitted an older inline image because this Codex full replay exceeded the upstream request-size limit. Reopen the image file if its visual contents are needed again.]";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NativeCodexImagePruneReceipt {
+    before_bytes: usize,
+    after_bytes: usize,
+    omitted_images: usize,
+}
+
+#[derive(Debug)]
+struct NativeCodexImageCandidate {
+    pointer: String,
+    serialized_bytes: usize,
+    top_level_index: usize,
+    historical_tool_output: bool,
+}
+
+fn json_pointer_append(pointer: &str, segment: &str) -> String {
+    let escaped = segment.replace('~', "~0").replace('/', "~1");
+    if pointer.is_empty() {
+        format!("/{escaped}")
+    } else {
+        format!("{pointer}/{escaped}")
+    }
+}
+
+fn collect_native_codex_data_image_candidates(
+    value: &Value,
+    pointer: &str,
+    top_level_index: usize,
+    historical_tool_output: bool,
+    candidates: &mut Vec<NativeCodexImageCandidate>,
+) {
+    match value {
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                collect_native_codex_data_image_candidates(
+                    item,
+                    &json_pointer_append(pointer, &index.to_string()),
+                    top_level_index,
+                    historical_tool_output,
+                    candidates,
+                );
+            }
+        }
+        Value::Object(object) => {
+            if object.get("type").and_then(Value::as_str) == Some("input_image")
+                && object
+                    .get("image_url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|url| url.starts_with("data:image/"))
+            {
+                candidates.push(NativeCodexImageCandidate {
+                    pointer: pointer.to_string(),
+                    serialized_bytes: serde_json::to_vec(value)
+                        .map(|bytes| bytes.len())
+                        .unwrap_or_default(),
+                    top_level_index,
+                    historical_tool_output,
+                });
+            }
+            for (key, child) in object {
+                if key == "image_url" {
+                    continue;
+                }
+                collect_native_codex_data_image_candidates(
+                    child,
+                    &json_pointer_append(pointer, key),
+                    top_level_index,
+                    historical_tool_output,
+                    candidates,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn omitted_native_codex_image_replacement(pointer: &str) -> Value {
+    let text = json!({
+        "type": "input_text",
+        "text": NATIVE_CODEX_OMITTED_IMAGE_TEXT,
+    });
+    // Codex emits images inside message content or function-call output
+    // arrays. A top-level input_image is also made schema-safe as a user
+    // message if a future client emits that shape.
+    if pointer.matches('/').count() == 2 {
+        json!({
+            "type": "message",
+            "role": "user",
+            "content": [text],
+        })
+    } else {
+        text
+    }
+}
+
+fn prune_oversized_native_codex_historical_images(
+    request: &mut Value,
+    trigger_bytes: usize,
+    target_bytes: usize,
+) -> NativeCodexImagePruneReceipt {
+    let before_bytes = serialized_body_len(&Channel::Responses, request) as usize;
+    if before_bytes <= trigger_bytes {
+        return NativeCodexImagePruneReceipt {
+            before_bytes,
+            after_bytes: before_bytes,
+            omitted_images: 0,
+        };
+    }
+    let Some(items) = request.get("input").and_then(Value::as_array) else {
+        return NativeCodexImagePruneReceipt {
+            before_bytes,
+            after_bytes: before_bytes,
+            omitted_images: 0,
+        };
+    };
+    let mut candidates = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let historical_tool_output = matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("function_call_output" | "custom_tool_call_output")
+        );
+        collect_native_codex_data_image_candidates(
+            item,
+            &json_pointer_append("/input", &index.to_string()),
+            index,
+            historical_tool_output,
+            &mut candidates,
+        );
+    }
+    // Preserve the newest user attachment and the newest image of either kind
+    // while there is a choice. Older tool output is omitted first, followed by
+    // older user attachments, each in source order. This keeps the current
+    // question's visual context whenever it fits under the byte target.
+    let protected_newest_user = candidates
+        .iter()
+        .rev()
+        .find(|candidate| !candidate.historical_tool_output)
+        .map(|candidate| candidate.pointer.clone());
+    let protected_newest_image = candidates
+        .iter()
+        .rev()
+        .map(|candidate| candidate.pointer.clone())
+        .next();
+    candidates.sort_by_key(|candidate| {
+        let protected = Some(&candidate.pointer) == protected_newest_user.as_ref()
+            || Some(&candidate.pointer) == protected_newest_image.as_ref();
+        (
+            protected,
+            !candidate.historical_tool_output,
+            candidate.top_level_index,
+            candidate.pointer.clone(),
+        )
+    });
+    let mut projected_bytes = before_bytes;
+    let mut omitted_images = 0;
+    for candidate in candidates {
+        if projected_bytes <= target_bytes {
+            break;
+        }
+        let Some(slot) = request.pointer_mut(&candidate.pointer) else {
+            continue;
+        };
+        let replacement = omitted_native_codex_image_replacement(&candidate.pointer);
+        let replacement_bytes = serde_json::to_vec(&replacement)
+            .map(|bytes| bytes.len())
+            .unwrap_or_default();
+        *slot = replacement;
+        projected_bytes = projected_bytes
+            .saturating_sub(candidate.serialized_bytes)
+            .saturating_add(replacement_bytes);
+        omitted_images += 1;
+    }
+    let after_bytes = serialized_body_len(&Channel::Responses, request) as usize;
+    NativeCodexImagePruneReceipt {
+        before_bytes,
+        after_bytes,
+        omitted_images,
+    }
+}
 // Buffered upstream responses are retained while protocol conversion and
 // settlement run. Keep that temporary allocation bounded independently from
 // the request-body gate above. SSE gets extra headroom for event framing and
@@ -2790,6 +2988,27 @@ async fn run_responses_compact_for_authorized_agent(
         &decision.upstream_channel,
         &decision,
     );
+    // Codex automatic compaction is token-based, while provider gateways often
+    // enforce a byte ceiling. A long screenshot history can therefore cross the
+    // latter first. For a complete native Codex FullReplay, deterministically
+    // replace the oldest historical data images with text before routing,
+    // cache identity, lineage, and the final wire are frozen. The mutation is
+    // the same on every replay, so it forms a stable local prefix rather than
+    // alternating between one oversized and one pruned body.
+    let _native_codex_image_prune =
+        if native_codex_route && upstream_body.get("previous_response_id").is_none() {
+            prune_oversized_native_codex_historical_images(
+                &mut upstream_body,
+                NATIVE_CODEX_FULL_REPLAY_IMAGE_PRUNE_TRIGGER_BYTES,
+                NATIVE_CODEX_FULL_REPLAY_IMAGE_PRUNE_TARGET_BYTES,
+            )
+        } else {
+            NativeCodexImagePruneReceipt {
+                before_bytes: 0,
+                after_bytes: 0,
+                omitted_images: 0,
+            }
+        };
     let identity_client_request =
         identity_request_with_codex_metadata(&client_request, trusted_codex_metadata.as_ref());
     let compact_session_identity = SessionIdentity::derive_for_agent(
@@ -4332,6 +4551,27 @@ async fn run_generation_for_authorized_agent(
         &mut reasoning_diagnostics,
     )
     .await;
+    // Codex automatic compaction is token-based, while provider gateways often
+    // enforce a byte ceiling. A long screenshot history can therefore cross the
+    // latter first. For a complete native Codex FullReplay, deterministically
+    // replace the oldest historical data images with text before routing,
+    // cache identity, lineage, and the final wire are frozen. The mutation is
+    // the same on every replay, so it forms a stable local prefix rather than
+    // alternating between one oversized and one pruned body.
+    let _native_codex_image_prune =
+        if native_codex_route && upstream_body.get("previous_response_id").is_none() {
+            prune_oversized_native_codex_historical_images(
+                &mut upstream_body,
+                NATIVE_CODEX_FULL_REPLAY_IMAGE_PRUNE_TRIGGER_BYTES,
+                NATIVE_CODEX_FULL_REPLAY_IMAGE_PRUNE_TARGET_BYTES,
+            )
+        } else {
+            NativeCodexImagePruneReceipt {
+                before_bytes: 0,
+                after_bytes: 0,
+                omitted_images: 0,
+            }
+        };
     let identity_client_request =
         identity_request_with_codex_metadata(&client_request, trusted_codex_metadata.as_ref());
     let session_identity = SessionIdentity::derive_for_agent(
@@ -5583,7 +5823,9 @@ async fn run_generation_for_authorized_agent(
         });
     // The semantic body and actual outbound Responses wire are both final at
     // this point. Keep an aggregate shape for post-response diagnostics only;
-    // payload size or content shape must never block transparent forwarding.
+    // no diagnostic, compression heuristic, or content-shape heuristic may
+    // block transparent forwarding. The explicit hard resource ceiling below is
+    // the only size gate.
     apply_prepared_body_lengths(&mut diagnostics, generation_plan.request_plan());
     let full_replay_risk_scope = (matches!(client_channel, Channel::Responses)
         && matches!(active_request_channel, Channel::Responses)
@@ -5641,7 +5883,7 @@ async fn run_generation_for_authorized_agent(
     let oversized_native_full_replay = native_responses_passthrough
         && final_scope_waterline_is_full_replay
         && remaining_external_previous_response_id.is_none()
-        && generation_plan.request_plan().body_len() > MAX_NATIVE_RESPONSES_FULL_REPLAY_BODY_BYTES;
+        && native_full_replay_body_exceeds_limit(generation_plan.request_plan().body_len());
     if oversized_native_full_replay {
         retire_native_maturity_scope(
             &state,
@@ -36357,6 +36599,118 @@ mod tests {
         );
 
         fs::remove_dir_all(config_dir).ok();
+    }
+
+    #[test]
+    fn native_full_replay_size_limit_accepts_the_reported_17_mib_session() {
+        assert!(!native_full_replay_body_exceeds_limit(17_205_624));
+        assert!(native_full_replay_body_exceeds_limit(
+            MAX_NATIVE_RESPONSES_FULL_REPLAY_BODY_BYTES + 1
+        ));
+    }
+
+    #[test]
+    fn native_codex_historical_image_prune_leaves_small_full_replay_unchanged() {
+        let image = format!("data:image/png;base64,{}", "A".repeat(256));
+        let request = json!({
+            "model": "deepseek-v4.1-flash",
+            "input": [{
+                "type": "function_call_output",
+                "call_id": "call-small",
+                "output": [{"type": "input_image", "image_url": image}]
+            }]
+        });
+        let original = request.clone();
+        let mut pruned = request;
+
+        let receipt =
+            prune_oversized_native_codex_historical_images(&mut pruned, 64 * 1024, 48 * 1024);
+
+        assert_eq!(receipt.omitted_images, 0);
+        assert_eq!(receipt.before_bytes, receipt.after_bytes);
+        assert_eq!(pruned, original);
+    }
+
+    #[test]
+    fn native_codex_historical_image_prune_keeps_latest_user_image_under_byte_target() {
+        let image = format!("data:image/png;base64,{}", "A".repeat(1400));
+        let mut request = json!({
+            "model": "deepseek-v4.1-flash",
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "call_id": "call-old-tool-a",
+                    "output": [{"type": "input_image", "image_url": image}]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "older user image"},
+                        {"type": "input_image", "image_url": image}
+                    ]
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call-old-tool-b",
+                    "output": [{"type": "input_image", "image_url": image}]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "latest screenshot"},
+                        {"type": "input_image", "image_url": image}
+                    ]
+                }
+            ]
+        });
+        let before = serialized_body_len(&Channel::Responses, &request) as usize;
+        assert!(before > 4500);
+
+        let receipt = prune_oversized_native_codex_historical_images(&mut request, 4500, 3800);
+        let after = serialized_body_len(&Channel::Responses, &request) as usize;
+
+        assert_eq!(receipt.before_bytes, before);
+        assert_eq!(receipt.after_bytes, after);
+        assert!(after <= 3800);
+        assert_eq!(receipt.omitted_images, 2);
+        assert_eq!(request["input"][0]["output"][0]["type"], "input_text");
+        assert_eq!(request["input"][2]["output"][0]["type"], "input_text");
+        assert_eq!(
+            request["input"][3]["content"][1]["type"], "input_image",
+            "the current user screenshot must be retained"
+        );
+        assert_eq!(
+            request["input"][1]["content"][1]["type"], "input_image",
+            "an older user image is preferred over the current one"
+        );
+    }
+
+    #[test]
+    fn native_codex_historical_image_prune_is_deterministic_for_replays() {
+        let image = format!("data:image/png;base64,{}", "B".repeat(1800));
+        let request = json!({
+            "model": "deepseek-v4.1-flash",
+            "input": [
+                {"type":"function_call_output","call_id":"a","output":[{"type":"input_image","image_url":image}]},
+                {"type":"function_call_output","call_id":"b","output":[{"type":"input_image","image_url":image}]},
+                {"type":"message","role":"user","content":[{"type":"input_image","image_url":image},{"type":"input_text","text":"latest"}]}
+            ]
+        });
+        let mut first = request.clone();
+        let mut second = request;
+        let first_receipt = prune_oversized_native_codex_historical_images(&mut first, 3500, 2600);
+        let second_receipt =
+            prune_oversized_native_codex_historical_images(&mut second, 3500, 2600);
+
+        assert!(first_receipt.omitted_images >= 1);
+        assert_eq!(first, second);
+        assert_eq!(first_receipt, second_receipt);
+        assert_eq!(
+            first["input"][2]["content"][0]["type"], "input_image",
+            "the newest image remains stable across replay"
+        );
     }
 
     #[tokio::test]

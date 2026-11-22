@@ -7067,8 +7067,8 @@
               <div class="route-page-head"><div><h2>上下文设置</h2><p>保留现有 Codex 注入设置；留空时使用 Codex 默认值。</p></div></div>
               <form class="route-context-form" id="codexContextPageForm" novalidate>
                 <label class="field"><span>上下文窗口（Token）</span><input id="codexContextPageWindowInput" type="text" inputmode="numeric" autocomplete="off" placeholder="留空使用 Codex 默认值" /><small>model_context_window</small></label>
-                <label class="field"><span>自动压缩上限（Token）</span><input id="codexContextPageAutoCompactInput" type="text" inputmode="numeric" autocomplete="off" placeholder="留空使用 Codex 默认值" /><small>model_auto_compact_token_limit</small></label>
-                <p class="codex-context-note">填写正整数；自动压缩上限不能大于上下文窗口。留空会移除对应覆盖值，交由 Codex 默认处理。</p>
+                <label class="field"><span>自动压缩上限（Token）</span><input id="codexContextPageAutoCompactInput" type="text" inputmode="numeric" autocomplete="off" placeholder="留空按上下文窗口自动计算" /><small>model_auto_compact_token_limit</small></label>
+                <p class="codex-context-note">填写正整数时完全按你的值执行；留空时按已填写的上下文窗口动态计算提前压缩线（当前为 60%），不会固定成某个 token 数。</p>
                 <div class="route-context-actions"><button class="primary-button" id="saveCodexContextPageButton" type="submit"><i class="icon" data-lucide="save"></i><span>保存设置</span></button></div>
               </form>
             </section>
@@ -7323,8 +7323,8 @@
       </header>
       <form class="drawer-body" id="codexContextForm" novalidate>
         <label class="field"><span>上下文窗口（Token）</span><input id="codexContextWindowInput" type="text" inputmode="numeric" autocomplete="off" placeholder="留空使用 Codex 默认值" /><small>model_context_window</small></label>
-        <label class="field"><span>自动压缩上限（Token）</span><input id="codexAutoCompactInput" type="text" inputmode="numeric" autocomplete="off" placeholder="留空使用 Codex 默认值" /><small>model_auto_compact_token_limit</small></label>
-        <p class="codex-context-note">填写正整数，不使用 K / M 单位。两项可以单独填写；自动压缩上限不能大于已填写的上下文窗口。设置不会提升上游模型的实际容量，请按上游支持的范围填写。</p>
+        <label class="field"><span>自动压缩上限（Token）</span><input id="codexAutoCompactInput" type="text" inputmode="numeric" autocomplete="off" placeholder="留空按上下文窗口自动计算" /><small>model_auto_compact_token_limit</small></label>
+        <p class="codex-context-note">填写正整数时按你的值执行，不使用 K / M 单位；留空时根据已填写的上下文窗口动态计算提前压缩线（当前为 60%）。设置不会提升上游模型的实际容量，请按上游支持的范围填写。</p>
         <p class="codex-context-note">保存后优先于旧版上游配置，每次注入和切换上游都会沿用。留空会移除对应覆盖值，交由 Codex 默认处理。只修改本地配置，不会额外发送上游请求。</p>
         <p class="codex-context-note" id="codexContextLegacyNote" hidden>当前显示旧版路由的有效设置；尚未保存时不会改变原来的阈值。</p>
       </form>
@@ -7409,7 +7409,7 @@
                 <div class="option-row"><div><b>大请求体 gzip</b><small>单次编码后发送</small></div><button class="switch mock-switch" type="button" role="switch" aria-checked="true" aria-label="大请求体 gzip"></button></div>
                 <div class="option-row"><div><b>prompt_cache_retention</b><small>第三方支持时保留</small></div><button class="switch mock-switch" type="button" role="switch" aria-checked="true" aria-label="prompt cache retention"></button></div>
                 <div class="option-row"><div><b>非 SSE compact 兼容</b><small>仅兼容需要的上游</small></div><button class="switch mock-switch" type="button" role="switch" aria-checked="false" aria-label="非 SSE compact 兼容"></button></div>
-                <label class="field"><span>Codex 自动压缩阈值（tokens）</span><input id="providerAutoCompactTokenLimit" type="number" min="1" step="1" inputmode="numeric" placeholder="留空：使用 Codex/模型默认" autocomplete="off" /><small>旧版按上游设置；若已保存 Codex 页的“上下文和自动压缩上限”，以该页为准。不会为同一条消息额外发送上游请求。</small></label>
+                <label class="field"><span>Codex 自动压缩阈值（tokens）</span><input id="providerAutoCompactTokenLimit" type="number" min="1" step="1" inputmode="numeric" placeholder="留空：按全局上下文窗口自动计算" autocomplete="off" /><small>旧版按上游设置；若已保存 Codex 页的“上下文和自动压缩上限”，以该页为准。不会为同一条消息额外发送上游请求。</small></label>
                 <label class="field"><span>自定义 User-Agent</span><input placeholder="留空：自动使用当前 Atoapi 版本" autocomplete="off" /></label>
               </div>
             </section>

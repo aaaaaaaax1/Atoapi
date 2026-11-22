@@ -1213,6 +1213,21 @@ impl InjectionContext {
         let model_config = explicit_model_config.or_else(|| {
             provider.and_then(|provider| provider.models.iter().find(|model| model.enabled))
         });
+        let user_context_window = config
+            .codex_context_settings
+            .as_ref()
+            .and_then(|settings| settings.model_context_window)
+            .filter(|window| *window > 0);
+        let configured_context_window =
+            user_context_window.or_else(|| model_config.and_then(|model| model.context_window));
+        let configured_auto_compact = config
+            .codex_context_settings
+            .as_ref()
+            .and_then(|settings| settings.model_auto_compact_token_limit)
+            .or_else(|| {
+                provider
+                    .and_then(|provider| config.auto_compact_token_limit_for_provider(&provider.id))
+            });
         let model = model_config
             .map(|model| model.id.clone())
             .unwrap_or_else(|| "gpt-5.2".to_string());
@@ -1241,9 +1256,11 @@ impl InjectionContext {
             default_channel: config.default_channel.label().to_string(),
             default_model: agent_model,
             default_model_is_explicit: explicit_model_config.is_some(),
-            model_context_window: model_config.and_then(|model| model.context_window),
-            auto_compact_token_limit: provider
-                .and_then(|provider| config.auto_compact_token_limit_for_provider(&provider.id)),
+            model_context_window: configured_context_window,
+            auto_compact_token_limit: codex_effective_auto_compact_token_limit(
+                user_context_window,
+                configured_auto_compact,
+            ),
             codex_context_settings: config.codex_context_settings.clone(),
             codex_models,
             discovered_codex_models: None,
@@ -1347,6 +1364,22 @@ fn write_claude_code_settings(path: &Path, context: &InjectionContext) -> Result
 
 const CODEX_DEFAULT_REASONING_EFFORTS: [&str; 6] =
     ["low", "medium", "high", "xhigh", "max", "ultra"];
+const CODEX_AUTO_COMPACT_CONTEXT_PERCENT: u32 = 60;
+
+fn codex_dynamic_auto_compact_token_limit(context_window: Option<u32>) -> Option<u32> {
+    context_window.filter(|window| *window > 0).map(|window| {
+        ((u64::from(window) * u64::from(CODEX_AUTO_COMPACT_CONTEXT_PERCENT)) / 100).max(1) as u32
+    })
+}
+
+fn codex_effective_auto_compact_token_limit(
+    context_window: Option<u32>,
+    explicit_limit: Option<u32>,
+) -> Option<u32> {
+    explicit_limit
+        .filter(|limit| *limit > 0)
+        .or_else(|| codex_dynamic_auto_compact_token_limit(context_window))
+}
 const CODEX_CHINESE_BASE_INSTRUCTIONS: &str = "你是 Codex，一个编码代理。你与用户共享同一个工作区，并持续协作，直到用户的意图被完整、可核验地处理完毕。请使用中文思考和回复；代码、命令、路径、协议字段和上游原文可以保持原样。";
 
 fn codex_reasoning_description(effort: &str) -> &'static str {
@@ -1875,22 +1908,22 @@ fn write_codex_config(path: &Path, context: &InjectionContext) -> Result<bool> {
     // Explicit agent-wide limits apply independently of a selected model and
     // survive route switches. Empty fields remove only the managed overrides;
     // the pre-injection user values remain in the restore record for disable.
+    // Auto-compaction is effective here: an explicit user/provider threshold
+    // wins, while an unset threshold is derived from the user's context window.
     if let Some(settings) = context.codex_context_settings.as_ref() {
-        for (field, configured) in [
-            ("model_context_window", settings.model_context_window),
-            (
-                "model_auto_compact_token_limit",
-                settings.model_auto_compact_token_limit,
-            ),
-        ] {
-            doc.as_table_mut().remove(field);
-            if let Some(configured) = configured {
-                doc[field] = value(i64::from(configured));
-            }
+        doc.as_table_mut().remove("model_context_window");
+        if let Some(configured) = settings.model_context_window {
+            doc["model_context_window"] = value(i64::from(configured));
         }
+        doc.as_table_mut().remove("model_auto_compact_token_limit");
         doc.as_table_mut()
             .remove("model_auto_compact_token_limit_scope");
-        if settings.model_auto_compact_token_limit.is_some() {
+        if let Some(limit) = settings
+            .model_auto_compact_token_limit
+            .or(context.auto_compact_token_limit)
+            .or_else(|| codex_dynamic_auto_compact_token_limit(settings.model_context_window))
+        {
+            doc["model_auto_compact_token_limit"] = value(i64::from(limit));
             doc["model_auto_compact_token_limit_scope"] = value("body_after_prefix");
         }
     }
@@ -4159,6 +4192,31 @@ model_reasoning_effort = "max"
     }
 
     #[test]
+    fn codex_dynamic_auto_compaction_scales_with_the_user_context_window() {
+        assert_eq!(
+            codex_dynamic_auto_compact_token_limit(Some(500_000)),
+            Some(300_000)
+        );
+        assert_eq!(
+            codex_dynamic_auto_compact_token_limit(Some(800_000)),
+            Some(480_000)
+        );
+        assert_eq!(
+            codex_dynamic_auto_compact_token_limit(Some(128_000)),
+            Some(76_800)
+        );
+        assert_eq!(codex_dynamic_auto_compact_token_limit(None), None);
+        assert_eq!(
+            codex_effective_auto_compact_token_limit(Some(500_000), Some(420_000)),
+            Some(420_000)
+        );
+        assert_eq!(
+            codex_effective_auto_compact_token_limit(Some(500_000), None),
+            Some(300_000)
+        );
+    }
+
+    #[test]
     fn codex_context_settings_apply_without_model_binding_and_clear_to_native_defaults() {
         let dir =
             std::env::temp_dir().join(format!("atoapi-codex-limits-{}", Uuid::new_v4().simple()));
@@ -4281,6 +4339,7 @@ model_reasoning_effort = "max"
             Some(740_000)
         );
 
+        context.auto_compact_token_limit = None;
         for (window, limit) in [
             (Some(500_000), Some(400_000)),
             (Some(872_000), None),
@@ -4293,6 +4352,7 @@ model_reasoning_effort = "max"
             });
             write_codex_config(&path, &context).unwrap();
             let doc: toml::Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            let expected_limit = codex_effective_auto_compact_token_limit(window, limit);
             assert_eq!(
                 doc.get("model_context_window")
                     .and_then(toml::Value::as_integer),
@@ -4301,12 +4361,12 @@ model_reasoning_effort = "max"
             assert_eq!(
                 doc.get("model_auto_compact_token_limit")
                     .and_then(toml::Value::as_integer),
-                limit.map(i64::from)
+                expected_limit.map(i64::from)
             );
             assert_eq!(
                 doc.get("model_auto_compact_token_limit_scope")
                     .and_then(toml::Value::as_str),
-                limit.map(|_| "body_after_prefix")
+                expected_limit.map(|_| "body_after_prefix")
             );
             assert_catalog(window.map(u64::from), Some(256_000));
             assert!(!write_codex_config(&path, &context).unwrap());
@@ -4322,6 +4382,7 @@ model_reasoning_effort = "max"
         assert!(write_codex_config(&path, &context).unwrap());
         assert_catalog(Some(500_000), None);
         assert!(!write_codex_config(&path, &context).unwrap());
+        context.auto_compact_token_limit = None;
         context.codex_context_settings = Some(CodexContextSettings::default());
         assert!(write_codex_config(&path, &context).unwrap());
         assert_catalog(None, None);
