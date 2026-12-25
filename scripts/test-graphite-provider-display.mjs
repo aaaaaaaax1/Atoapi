@@ -23,7 +23,7 @@ const scopeResult = await build({
   write: false
 });
 const scopeModuleUrl = `data:text/javascript;base64,${Buffer.from(scopeResult.outputFiles[0].text).toString("base64")}`;
-const { providersForGraphiteAgent } = await import(scopeModuleUrl);
+const { providersForGraphiteAgent, singleEnabledProviderForGraphiteAgent } = await import(scopeModuleUrl);
 
 const mappingsSourcePath = fileURLToPath(new URL("../src/graphite/modelMappings.ts", import.meta.url));
 const mappingsResult = await build({
@@ -109,6 +109,35 @@ assert.deepEqual(
   "a shared provider detached from this Agent must not reappear because of a stale order entry"
 );
 
+const autoBindProviders = [
+  { id: "shared", enabled: true },
+  { id: "agent-codex-bound", enabled: false },
+  { id: "unregistered-global", enabled: true }
+];
+assert.equal(
+  singleEnabledProviderForGraphiteAgent(autoBindProviders, scopeAgent, ["shared"])?.id,
+  "shared",
+  "a sole enabled provider registered to the Agent should be selected automatically"
+);
+assert.equal(
+  singleEnabledProviderForGraphiteAgent(
+    autoBindProviders.map((provider) => ({ ...provider, enabled: true })),
+    scopeAgent,
+    ["shared"]
+  ),
+  null,
+  "multiple enabled Agent-scoped providers must still require an explicit choice"
+);
+assert.equal(
+  singleEnabledProviderForGraphiteAgent(
+    [{ id: "unregistered-global", enabled: true }],
+    { ...scopeAgent, provider_id: null },
+    []
+  ),
+  null,
+  "global providers outside this Agent scope must not be silently inherited"
+);
+
 const sharedActualModelMappings = normalizeGraphiteModels([
   { id: "deepseek-ai/deepseek-v4.1-flash", request_model_id: "gpt-5.6-luna", context_window: 128000 },
   { id: "deepseek-ai/deepseek-v4.1-flash", request_model_id: "gpt-6.1-sol", context_window: 256000 }
@@ -147,6 +176,11 @@ assert.doesNotMatch(
   toggleSource,
   /active_provider_id|providers\[0\]/,
   "an unbound Agent must not silently inherit the global upstream"
+);
+assert.match(
+  toggleSource,
+  /singleEnabledProviderForGraphiteAgent[\s\S]*?activateAgentProvider\(agent, onlyEnabledProvider, true\)/,
+  "enabling an unbound Agent should bind and activate its sole registered enabled upstream"
 );
 assert.match(
   controlPlaneSource,

@@ -63,6 +63,21 @@ export function providersForGraphiteAgent(
     .map(({ provider }) => provider);
 }
 
+/**
+ * Resolve the only enabled upstream explicitly registered to an Agent.
+ * Injection can safely auto-bind this case because there is no routing choice
+ * to guess; shared/global providers that are not in the Agent scope stay out.
+ */
+export function singleEnabledProviderForGraphiteAgent(
+  providers: ProviderConfig[],
+  agent: AgentInjectionConfig,
+  providerOrder: readonly string[] = []
+): ProviderConfig | null {
+  const enabledProviders = providersForGraphiteAgent(providers, agent, providerOrder)
+    .filter((provider) => provider.enabled);
+  return enabledProviders.length === 1 ? enabledProviders[0] : null;
+}
+
 function providerIdPart(value: string): string {
   return value
     .trim()
