@@ -30,7 +30,7 @@ import type {
 } from "./graphite/frameProtocol";
 import {
   providersForGraphiteAgent,
-  singleEnabledProviderForGraphiteAgent
+  firstEnabledProviderForGraphiteAgent
 } from "./graphite/providerScope";
 import { modelMappingKey, normalizeGraphiteModels } from "./graphite/modelMappings";
 import { parseCodexContextSettings } from "./graphite/codexContextSettings";
@@ -527,11 +527,11 @@ export function useGraphiteControlPlane(): GraphitePrototypeHostProps {
   async function toggleAgentInjection(agent: AgentInjectionConfig): Promise<string> {
     if (!agent.enabled && !agent.provider_id) {
       const providerOrder = config?.agent_provider_orders?.find((entry) => entry.agent_id === agent.id)?.provider_ids ?? [];
-      const onlyEnabledProvider = config
-        ? singleEnabledProviderForGraphiteAgent(config.providers, agent, providerOrder)
+      const firstEnabledProvider = config
+        ? firstEnabledProviderForGraphiteAgent(config.providers, agent, providerOrder)
         : null;
-      if (onlyEnabledProvider) {
-        return activateAgentProvider(agent, onlyEnabledProvider, true);
+      if (firstEnabledProvider) {
+        return activateAgentProvider(agent, firstEnabledProvider, true);
       }
       setSelectedAgentId(agent.id);
       throw new Error("请先为当前 Agent 明确选择上游，然后再开启注入。");

@@ -23,7 +23,7 @@ const scopeResult = await build({
   write: false
 });
 const scopeModuleUrl = `data:text/javascript;base64,${Buffer.from(scopeResult.outputFiles[0].text).toString("base64")}`;
-const { providersForGraphiteAgent, singleEnabledProviderForGraphiteAgent } = await import(scopeModuleUrl);
+const { providersForGraphiteAgent, firstEnabledProviderForGraphiteAgent } = await import(scopeModuleUrl);
 
 const mappingsSourcePath = fileURLToPath(new URL("../src/graphite/modelMappings.ts", import.meta.url));
 const mappingsResult = await build({
@@ -115,27 +115,36 @@ const autoBindProviders = [
   { id: "unregistered-global", enabled: true }
 ];
 assert.equal(
-  singleEnabledProviderForGraphiteAgent(autoBindProviders, scopeAgent, ["shared"])?.id,
+  firstEnabledProviderForGraphiteAgent(autoBindProviders, scopeAgent, ["shared"])?.id,
   "shared",
-  "a sole enabled provider registered to the Agent should be selected automatically"
+  "the first enabled provider registered to the Agent should be selected automatically"
 );
 assert.equal(
-  singleEnabledProviderForGraphiteAgent(
+  firstEnabledProviderForGraphiteAgent(
     autoBindProviders.map((provider) => ({ ...provider, enabled: true })),
     scopeAgent,
     ["shared"]
-  ),
-  null,
-  "multiple enabled Agent-scoped providers must still require an explicit choice"
+  )?.id,
+  "shared",
+  "multiple enabled providers should use the first provider in the saved Agent order"
 );
 assert.equal(
-  singleEnabledProviderForGraphiteAgent(
+  firstEnabledProviderForGraphiteAgent(
     [{ id: "unregistered-global", enabled: true }],
     { ...scopeAgent, provider_id: null },
     []
   ),
   null,
   "global providers outside this Agent scope must not be silently inherited"
+);
+assert.equal(
+  firstEnabledProviderForGraphiteAgent(
+    [{ id: "agent-codex-disabled", enabled: false }],
+    { ...scopeAgent, provider_id: null },
+    ["agent-codex-disabled"]
+  ),
+  null,
+  "disabled Agent-scoped providers must not be bound for injection"
 );
 
 const sharedActualModelMappings = normalizeGraphiteModels([
@@ -175,12 +184,12 @@ const toggleSource = controlPlaneSource.slice(toggleStart, toggleEnd);
 assert.doesNotMatch(
   toggleSource,
   /active_provider_id|providers\[0\]/,
-  "an unbound Agent must not silently inherit the global upstream"
+  "an unbound Agent must use its first enabled upstream registered to the Agent"
 );
 assert.match(
   toggleSource,
-  /singleEnabledProviderForGraphiteAgent[\s\S]*?activateAgentProvider\(agent, onlyEnabledProvider, true\)/,
-  "enabling an unbound Agent should bind and activate its sole registered enabled upstream"
+  /firstEnabledProviderForGraphiteAgent[\s\S]*?activateAgentProvider\(agent, firstEnabledProvider, true\)/,
+  "enabling an unbound Agent should bind and activate its first registered enabled upstream"
 );
 assert.match(
   controlPlaneSource,
